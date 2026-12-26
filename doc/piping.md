@@ -29,9 +29,9 @@ How each case is handled:
   stdout at the end, so the `moov` atom lands at the head exactly like
   file output (MP4 `+faststart`). This temp file is *named* — movenc's
   faststart pass re-opens the output by name to shuffle the moov — so it
-  cannot be pre-unlinked: a hard kill (`SIGKILL`) can leave a
-  `webify-XXXXXX` file behind in `$TMPDIR`; every normal exit, including
-  failures, removes it.
+  cannot be pre-unlinked: a signal that kills webify (`SIGKILL`, `SIGTERM`, a
+  reader that closes the pipe) can leave a `webify-XXXXXX` file behind in
+  `$TMPDIR`; every normal exit, including failures and `--timeout`, removes it.
 
 If a temporary file cannot be created at all, webify degrades gracefully
 with a warning instead of failing: video input streams (the container

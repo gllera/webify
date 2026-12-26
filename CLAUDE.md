@@ -33,7 +33,8 @@ Two flags exist for asset-self-hosting integration (e.g. SRR's `asset-peek` /
   stream webify can *decode* (decoder check, not just a demuxer match) →
   `supported:true` + predicted output type; (2) else if FFmpeg opened it, take
   the type FFmpeg already knows (`ffmpeg_mime`: `iformat->mime_type`, else a
-  demuxer-name map — audio is the case, e.g. mp3/wav/flac/ogg/m4a); (3) else
+  demuxer-name map — an undecodable codec, an over-large canvas, a tiled HEIC);
+  audio-only input is layer 1 (`audio/mp4`, `supported:true`); (3) else
   `peek_identify` sniffs a non-media asset with the statically-linked **embedded**
   libmagic (pdf/svg/fonts). gzip is inflated here (zlib `gz*`) to sniff the
   *inner* type and tagged `encoding:"gzip"` — a static musl binary can't `dlopen`
@@ -43,7 +44,7 @@ Two flags exist for asset-self-hosting integration (e.g. SRR's `asset-peek` /
   `{"mimetype","extension"}`. Purely additive: the media bytes are byte-identical
   to a run without it (asserted in `test.sh`); rejected with a stdout `<output>`.
 
-`--peek` lives in `webify_peek` (sharing `pick_streams` / `check_canvas` with the
+`--peek` lives in `webify_peek` (sharing `pick_streams` / `check_picture` with the
 transcode, so its verdict can't drift from what `webify_run` accepts) /
 `peek_identify` / `mime_to_ext`;
 `--json` in the `emit_json` tail of `webify_run`. **libmagic** is vendored
@@ -78,10 +79,12 @@ filter):
   size is only learned by decoding — so an over-large frame is refused *before*
   it is allocated; the coded dims and each decoded frame are checked again
   (`pixels_ok`). `--peek` applies the same gate: an over-limit (or unsizable)
-  canvas is `supported:false` with the source's type. **`--timeout S`** (default 0/off;
-  `WEBIFY_TIMEOUT`) is a wall-clock `SIGALRM` ceiling (SRR passes it per asset).
-  `RLIMIT_AS` is opt-in via `WEBIFY_MEM_MB` (address-space caps fight mmap
-  allocators).
+  canvas is `supported:false` with the source's type.
+- **Limits are on by default** (`sandbox_limits`): **`--timeout S`** /
+  `WEBIFY_TIMEOUT` is a wall-clock `SIGALRM` ceiling (12 h, `--peek` 5 min; 0 = off)
+  and `WEBIFY_MEM_MB` an `RLIMIT_AS` (4096; 0 = off; 128 MP stills need over 3 GB).
+  `open_input` tightens it to 512 MB while FFmpeg reads headers: the MP4 sample
+  index is as big as the file *declares*, so 1 KB could take 2.8 GB.
 
 **Invariant: the sandbox never changes output bytes** — it only restricts syscalls
 or aborts; `WEBIFY_NO_SANDBOX=1` output is byte-identical (asserted implicitly by
@@ -107,7 +110,11 @@ FUZZ=1 ./build.sh # export the libFuzzer binary to ./dist/webify_fuzz
 1. **Three output classes, two muxers**: video → H.264/AAC MP4, audio-only →
    AAC M4A (the same mp4 muxer + AAC encoder, just no video stream), image/GIF →
    AVIF. No other muxer or encoder is compiled into the FFmpeg build. An input
-   with neither a decodable video nor audio stream is rejected.
+   with neither a decodable video nor audio stream is rejected, and so is a
+   picture webify could only convert in part (`check_picture`: a tiled HEIC/AVIF,
+   an AVIF with an alpha stream) — never exit 0 with something missing. Damaged
+   packets are skipped with a warning; `check_decoded` fails the job when more
+   than two thirds were lost.
 2. **One effort tier, one quality dial**: `-q 0..10` maps to the x264/AVIF CRF
    and the AAC bitrate; nothing else trades quality or time.
 3. **Piped i/o is byte-identical to file i/o.** Piped video output spools
@@ -125,11 +132,17 @@ FUZZ=1 ./build.sh # export the libFuzzer binary to ./dist/webify_fuzz
    sets the size, `--max` sets the resolution); only the AAC audio bitrate is
    capped by a lossy source's own rate.
 8. **EXIF/display-matrix rotation baked in; interlaced video deinterlaced
-   (bwdif); HDR (PQ/HLG) video tonemapped to SDR bt709.**
+   (bwdif); HDR (PQ/HLG) video tonemapped to SDR bt709.** Every video states all
+   three colour tags (`tag_colors`): with one missing, Chrome guesses them from
+   the output height and shows HD sources scaled to 480p in the wrong colours.
+   Every frame of the source is shown, the last included
+   (`AV_CODEC_FLAG_FRAME_DURATION`), starting at 0.
 9. **The sandbox never changes output bytes and encodes stay byte-stable across
    core counts.** Every encoded path (x264, libaom, aac, and the HDR tonemap —
    its error-diffusion zscale is pinned to one thread in `tonemap_spec`) is
-   thread-deterministic. The golden hashes (`goldens/<arch>.sha256`, enforced by the hermetic `test` stage)
+   thread-deterministic, and x264 runs with `cpu-independent=1`: its AVX-512 code
+   rounds differently, so without it the goldens depend on which CPU a CI runner
+   has. The golden hashes (`goldens/<arch>.sha256`, enforced by the hermetic `test` stage)
    pin this — fixtures are `-threads 1` so their bytes don't drift with the
    runner's cores either.
 

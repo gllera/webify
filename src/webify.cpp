@@ -125,6 +125,9 @@ extern const unsigned char _binary_magic_mgc_end[];
  * no-ops where they don't apply; lanczos only kicks in for --max scaling, and
  * libaom takes no RGB so swscale always does the RGB→YUV subsampling) */
 #define IMAGE_SWS "lanczos+accurate_rnd+full_chroma_int+full_chroma_inp"
+/* the video downscale: sharper than swscale's default bicubic, which needs
+ * 5-14% more bytes for the same VMAF. No effect when nothing is scaled */
+#define VIDEO_SWS "lanczos+accurate_rnd"
 
 /* -q/--quality and the --max box mean the same thing in both the video and
  * image pipelines, so callers don't care which one runs */
@@ -136,8 +139,9 @@ static struct {
     double max_fps; /* video only; 0 = keep every frame */
     long   max_pixels; /* reject any decoded frame bigger than this (w*h); a
                           decompression-bomb guard. 0 = unbounded */
-    int    timeout;    /* wall-clock ceiling in seconds; 0 = unlimited */
-} opt = { 0, 0, -1.0, 0, 134217728L /* 128 MP */, 0 };
+    int    timeout;    /* wall-clock ceiling in seconds; 0 = unlimited, <0 =
+                          the mode's default (sandbox_limits) */
+} opt = { 0, 0, -1.0, 0, 134217728L /* 128 MP */, -1 };
 
 /* progress on stderr, only when it is a terminal and the duration is known */
 static struct {
@@ -190,6 +194,10 @@ struct Pipe {
     int              prog;      /* report progress from this pipe's frames  */
     double           min_gap;   /* --max @F as a minimum pts spacing (s)    */
     double           next_keep; /* next pts (s) that won't be dropped       */
+    int64_t          ts_off;    /* the input's start, taken off every pts   */
+    int64_t          next_pts;  /* where the last frame ends                */
+    int              frames;    /* frames decoded                           */
+    int              bad;       /* packets the decoder gave up on           */
 };
 
 /* av_err2str's compound literal is not valid C++ */
@@ -200,7 +208,7 @@ static const char *err2str(int errnum)
 }
 
 /* a frame of w*h pixels within the --max-pixels bomb guard? Checked against the
- * container's coded dimensions (check_canvas, before the decoder allocates) and
+ * container's coded dimensions (check_picture, before the decoder allocates) and
  * again against each decoded frame (headers can lie). */
 static int pixels_ok(int w, int h)
 {
@@ -213,6 +221,30 @@ static int pixels_ok(int w, int h)
 static int64_t codec_max_pixels(void)
 {
     return opt.max_pixels > 0 ? FFMIN(opt.max_pixels, (long)INT_MAX) : 0;
+}
+
+/* avformat_open_input under a tighter memory limit than the rest of the run.
+ * Opening only reads headers and builds the sample index, but the index's size
+ * is whatever the file declares: 1 KB of MP4 can claim 80 million samples, which
+ * FFmpeg allocates and fills (2.8 GB) before a byte of media is read. A real
+ * ten-hour film needs about 100 MB. `extra` is what the caller already holds (a
+ * slurped input). No limit in force = none set here either. */
+#define OPEN_MEM ((rlim_t)512 << 20)
+
+static int open_input(AVFormatContext **ifmt, const char *path, size_t extra)
+{
+    struct rlimit all, low;
+    int ret, capped = !getrlimit(RLIMIT_AS, &all) && all.rlim_cur != RLIM_INFINITY;
+
+    if (capped) {
+        low          = all;
+        low.rlim_cur = FFMIN(all.rlim_cur, OPEN_MEM + extra);
+        setrlimit(RLIMIT_AS, &low);
+    }
+    ret = avformat_open_input(ifmt, path, NULL, NULL);
+    if (capped)
+        setrlimit(RLIMIT_AS, &all);
+    return ret;
 }
 
 /* avformat_find_stream_info with the guard handed to the decoders it opens: it
@@ -460,12 +492,12 @@ static int alloc_stdin_pb(StdinIO *io, int (*read_cb)(void *, uint8_t *, int),
 }
 
 /* open a demuxer on a custom avio context (the stdin paths) */
-static int open_with_pb(AVFormatContext **ifmt, AVIOContext *pb)
+static int open_with_pb(AVFormatContext **ifmt, const StdinIO *io)
 {
     if (!(*ifmt = avformat_alloc_context()))
         return AVERROR(ENOMEM);
-    (*ifmt)->pb = pb;
-    return avformat_open_input(ifmt, "", NULL, NULL);
+    (*ifmt)->pb = io->pb;
+    return open_input(ifmt, "", 2 * io->size); /* its buffer grows by doubling */
 }
 
 static int open_stdin_input(const char *in_path, AVFormatContext **ifmt, StdinIO *io)
@@ -528,7 +560,7 @@ static int open_stdin_input(const char *in_path, AVFormatContext **ifmt, StdinIO
     }
     if ((ret = alloc_stdin_pb(io, read_cb, seek_cb)) < 0)
         return ret;
-    return open_with_pb(ifmt, io->pb);
+    return open_with_pb(ifmt, io);
 }
 
 static void close_stdin_io(StdinIO *io)
@@ -576,6 +608,22 @@ static int open_decoder(AVFormatContext *ifmt, int stream_index, int threads,
     }
     *out = dec;
     return 0;
+}
+
+/* the decoder's next frame, stepping over what it cannot decode: a damaged
+ * packet costs its own frames, not the whole job. Returns 0, EAGAIN/EOF as
+ * avcodec_receive_frame does, or an error worth stopping for — out of memory,
+ * or a decoder that only ever errors (each real error uses up a queued packet,
+ * and no decoder queues that many). */
+static int next_frame(AVCodecContext *dec, AVFrame *f, int *bad)
+{
+    int ret, tries = 0;
+
+    while ((ret = avcodec_receive_frame(dec, f)) < 0 &&
+           ret != AVERROR(EAGAIN) && ret != AVERROR_EOF &&
+           ret != AVERROR(ENOMEM) && ++tries < 256)
+        ++*bad;
+    return ret;
 }
 
 static int alloc_pipe_buffers(Pipe *p)
@@ -680,11 +728,15 @@ static int is_hdr_trc(enum AVColorTransferCharacteristic trc)
     return trc == AVCOL_TRC_SMPTE2084 || trc == AVCOL_TRC_ARIB_STD_B67;
 }
 
-/* encoder thread count by output width: <512 -> 2, 480p-ish -> 4,
- * 720-1080p -> 8, 1440p+ -> 16 */
-static int width_threads(int w)
+/* encoder threads by output width, never by core count: x264's output depends
+ * on the number. libaom's does not, but it can use no more than this */
+static int aom_threads(int w)
 {
     return w >= 2560 ? 16 : w >= 1280 ? 8 : w >= 512 ? 4 : 2;
+}
+static int x264_threads(int w)
+{
+    return w >= 2560 ? 16 : w >= 512 ? 8 : 4;
 }
 
 /* does the frame actually use transparency? checks the palette for
@@ -756,11 +808,13 @@ static const uint8_t *coded_sd(const AVStream *st, enum AVPacketSideDataType t)
  * always can: slurped, spooled or real files — decode the first frame just
  * to look at it, and let the caller rewind. With detect_anim (every image
  * input, whose still/animation encoder setup differs before any frame flows)
- * it keeps decoding to learn whether a second frame proves an animation and
- * whether the source carries real transparency (the AVIF auxiliary alpha
- * stream); a video peek wants only the orientation/HDR side data of the first
- * frame. A still decoded cleanly to EOF keeps its one frame (`still`), which
- * the transcode encodes directly instead of rewinding to decode it again. */
+ * it keeps decoding a GIF to learn whether a second frame proves an animation,
+ * and looks for real transparency (the AVIF auxiliary alpha stream); a video
+ * peek wants only the orientation/HDR side data of the first frame. Any other
+ * image format is its first frame: what follows it in the file is not part of
+ * the picture (the gain map after an Ultra HDR JPEG, a camera's preview). A
+ * still keeps its one frame (`still`), which the transcode encodes directly
+ * instead of rewinding to decode it again. */
 static struct {
     int32_t m[9]; int set; double peak; int animated; int alpha;
     AVFrame *still;
@@ -771,7 +825,8 @@ static void peek_first_frame(AVFormatContext *ifmt, int vidx, int detect_anim)
     AVCodecContext *dec = NULL;
     AVPacket *pkt = av_packet_alloc();
     AVFrame *fr = av_frame_alloc();
-    int ret, flushed = 0, frames = 0, eof = 0, clean = 1, keep = 0;
+    int ret, flushed = 0, frames = 0, eof = 0, bad = 0, keep = 0;
+    int can_animate = !strcmp(ifmt->iformat->name, "gif");
 
     peeked = {};
     if (!pkt || !fr || open_decoder(ifmt, vidx, detect_anim ? 0 : 1, &dec) < 0)
@@ -784,15 +839,15 @@ static void peek_first_frame(AVFormatContext *ifmt, int vidx, int detect_anim)
             eof     = ret == AVERROR_EOF;
             flushed = 1;
             ret     = avcodec_send_packet(dec, NULL);
-        } else {
-            /* the whole input decoded without an error the transcode would
-             * fail on: a still's one frame is final */
-            keep = eof && clean && frames == 1;
+        } else { /* the whole input decoded: a still's one frame is final */
+            keep = eof && frames == 1;
             break;
         }
+        if (ret < 0 && ret != AVERROR(ENOMEM))
+            continue; /* a damaged packet: the transcode skips it too */
         if (ret < 0)
             break;
-        while ((ret = avcodec_receive_frame(dec, fr)) >= 0) {
+        while ((ret = next_frame(dec, fr, &bad)) >= 0) {
             if (!pixels_ok(fr->width, fr->height)) {
                 av_frame_unref(fr);
                 goto end; /* bomb guard: let the caller reopen and reject */
@@ -824,9 +879,13 @@ static void peek_first_frame(AVFormatContext *ifmt, int vidx, int detect_anim)
              * frame's side data */
             if (peeked.animated && peeked.alpha)
                 goto end;
+            if (detect_anim && !can_animate) {
+                keep = 1;
+                goto end;
+            }
         }
         if (ret != AVERROR(EAGAIN) && ret != AVERROR_EOF)
-            clean = 0; /* a decode error: the transcode will meet it too */
+            break;
         if (frames > 0 && !detect_anim)
             break; /* the first frame settles it */
     }
@@ -877,17 +936,40 @@ static enum InputKind pick_streams(AVFormatContext *ifmt, int *vidx, int *aidx)
     return IN_VIDEO;
 }
 
-/* decompression-bomb guard on the coded dimensions, before the decoder
+/* can webify convert all of this picture? Two things say no, and --peek and the
+ * transcode ask here so they agree. Logs why; returns 0 or the error.
+ *
+ * A HEIC/AVIF whose image is put together from several streams: a grid of tiles
+ * (how phones store photos), or colour plus a separate alpha stream. Decoding
+ * just the one stream would "succeed" with a single tile, or with the
+ * transparency gone, so refuse and let the caller keep the original.
+ *
+ * The decompression-bomb guard on the coded dimensions, before the decoder
  * allocates a frame buffer for them (the per-frame check in push_frame catches
  * headers that lie). A codec whose size only decoding reveals (PNG) was
  * already refused by the probe decoder's max_pixels, which leaves the size
  * unknown — and an unknown size can't build the buffersrc anyway, so name the
- * likely cause here rather than fail later in the filter graph. Logs why;
- * returns 0 or the error. */
-static int check_canvas(const AVStream *st, const char *in_path)
+ * likely cause here rather than fail later in the filter graph. */
+static int check_picture(const AVFormatContext *ifmt, int vidx, const char *in_path)
 {
-    const AVCodecParameters *par = st->codecpar;
+    const AVCodecParameters *par = ifmt->streams[vidx]->codecpar;
 
+    for (unsigned g = 0; g < ifmt->nb_stream_groups; g++) {
+        const AVStreamGroup *stg = ifmt->stream_groups[g];
+        int tiles = stg->type == AV_STREAM_GROUP_PARAMS_TILE_GRID;
+
+        if (!tiles && stg->type != AV_STREAM_GROUP_PARAMS_ALPHA)
+            continue;
+        for (unsigned i = 0; i < stg->nb_entries; i++)
+            if (stg->entries[i]->type == AV_STREAM_GROUP_ENTRY_STREAM &&
+                stg->entries[i]->stream->index == vidx) {
+                av_log(NULL, AV_LOG_ERROR, tiles
+                       ? "'%s' is a tiled image, which webify cannot join yet\n"
+                       : "'%s' keeps its transparency in a separate image, "
+                         "which webify cannot read yet\n", in_path);
+                return AVERROR(ENOTSUP);
+            }
+    }
     if (par->width <= 0 || par->height <= 0) {
         av_log(NULL, AV_LOG_ERROR, "cannot determine the size of '%s'%s\n",
                in_path, opt.max_pixels > 0 ? " (over --max-pixels?)" : "");
@@ -1031,7 +1113,9 @@ static int alloc_encoder(Pipe *p, const char *name, const AVCodec **codec)
 
 /* the libaom options the AVIF color and alpha streams share: row-mt at the
  * tuned speed (avifenc defaults to speed 6; webify digs deeper — files are
- * downloaded many times), and all-intra for a still */
+ * downloaded many times), and all-intra for a still. A still also gets 64x64
+ * superblocks: libaom would pick 128x128 above 480p, which leaves row-mt half
+ * the rows to work on (~25% slower) for no gain in size */
 static void avif_opts(AVDictionary **opts, int crf)
 {
     av_dict_set_int(opts, "crf", crf, 0);
@@ -1040,6 +1124,7 @@ static void avif_opts(AVDictionary **opts, int crf)
     if (!peeked.animated) {
         av_dict_set(opts, "usage", "allintra", 0);
         av_dict_set(opts, "still-picture", "1", 0);
+        av_dict_set(opts, "aom-params", "sb-size=64", 0);
     }
 }
 
@@ -1049,7 +1134,7 @@ static void avif_opts(AVDictionary **opts, int crf)
 static void setup_avif(Pipe *p, AVDictionary **opts)
 {
     p->enc->bit_rate     = 0;
-    p->enc->thread_count = width_threads(p->enc->width);
+    p->enc->thread_count = aom_threads(p->enc->width);
     avif_opts(opts, peeked.animated ? avif_anim_crf() : avif_still_crf());
     /* animated GIF -> animated AVIF (the muxer's 'avis' brand), inter-coded at
      * the video gop — all-intra would spend a full keyframe on every GIF frame
@@ -1063,14 +1148,48 @@ static void setup_avif(Pipe *p, AVDictionary **opts)
  * spends what the quality needs, --max bounds the resolution). preset
  * veryslow: the recommended quality/size tradeoff for download-once web video
  * (placebo costs ~4x the time for ~1% fewer bytes). bit_rate stays 0 — a
- * nonzero rate would flip libx264 into ABR mode. */
+ * nonzero rate would flip libx264 into ABR mode. cpu-independent: x264's
+ * AVX-512 mbtree rounds differently from its other versions, so without it the
+ * bytes depend on the machine's CPU (no measurable cost in time or size). */
 static void setup_video(Pipe *p, AVDictionary **opts)
 {
     p->enc->bit_rate     = 0;
     p->enc->gop_size     = 240;
-    p->enc->thread_count = width_threads(p->enc->width);
+    p->enc->thread_count = x264_threads(p->enc->width);
     av_dict_set_int(opts, "crf", x264_video_crf(), 0);
     av_dict_set(opts, "preset", "veryslow", 0);
+    av_dict_set(opts, "x264-params", "cpu-independent=1", 0);
+}
+
+/* a tag the source states and H.264 can carry? Files hold reserved values, and
+ * FFmpeg numbers its own additions from 256 */
+static int tag_known(int v, const char *name)
+{
+    return v != AVCOL_PRI_UNSPECIFIED && v < 256 && name && strcmp(name, "reserved");
+}
+
+/* the colour tags of an SDR video. Browsers trust the matrix only when the
+ * primaries and the transfer are stated too; with any of them missing, Chrome
+ * guesses all three from the *output* height, so an HD (BT.709) source scaled to
+ * 480p was shown with BT.601 colours. Keep what the source states and fill the
+ * gaps by the source's size, as players do. RGB sources are BT.601/sRGB: that is
+ * what swscale converts them to. PAL's nominal gamma 2.8 is written as BT.709:
+ * no player applies it, but Chrome would, and darken the picture. */
+static void tag_colors(AVCodecContext *enc, const AVCodecContext *dec, int rgb)
+{
+    int hd = !rgb && (dec->width >= 1280 || dec->height > 576);
+
+    if (enc->colorspace == AVCOL_SPC_UNSPECIFIED)
+        enc->colorspace = hd ? AVCOL_SPC_BT709 : AVCOL_SPC_SMPTE170M;
+    enc->color_primaries =
+        tag_known(dec->color_primaries, av_color_primaries_name(dec->color_primaries))
+            ? dec->color_primaries
+            : hd || rgb ? AVCOL_PRI_BT709 : AVCOL_PRI_SMPTE170M;
+    enc->color_trc =
+        tag_known(dec->color_trc, av_color_transfer_name(dec->color_trc)) &&
+        dec->color_trc != AVCOL_TRC_GAMMA28
+            ? dec->color_trc
+            : rgb ? AVCOL_TRC_IEC61966_2_1 : AVCOL_TRC_BT709;
 }
 
 /* the AVIF transparency layout: the alpha plane rides as a second AV1
@@ -1151,10 +1270,11 @@ static int init_video(Pipe *p, AVFormatContext *ifmt, AVFormatContext *ofmt,
     dejpeg(&pix, &rng);
     snprintf(args, sizeof(args),
              "video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d"
-             ":colorspace=%d:range=%d",
+             ":colorspace=%d:range=%d:chroma_location=%d:alpha_mode=%d",
              p->dec->width, p->dec->height, pix,
              ist->time_base.num, ist->time_base.den, sar.num, FFMAX(sar.den, 1),
-             p->dec->colorspace, rng);
+             p->dec->colorspace, rng, p->dec->chroma_sample_location,
+             p->dec->alpha_mode);
     if (p->dec->framerate.num > 0 && p->dec->framerate.den > 0)
         av_strlcatf(args, sizeof(args), ":frame_rate=%d/%d",
                     p->dec->framerate.num, p->dec->framerate.den);
@@ -1177,7 +1297,8 @@ static int init_video(Pipe *p, AVFormatContext *ifmt, AVFormatContext *ofmt,
                  "scale=w=min(iw\\,%d):h=min(ih\\,%d)"
                  ":force_original_aspect_ratio=decrease%s,",
                  maxw ? maxw : INT_MAX, maxh ? maxh : INT_MAX,
-                 image ? ":flags=" IMAGE_SWS : ":force_divisible_by=2");
+                 image ? ":flags=" IMAGE_SWS
+                       : ":force_divisible_by=2:flags=" VIDEO_SWS);
     hdr = is_hdr_trc(p->dec->color_trc);
     if (image) {
         /* AVIF stays 4:2:0 (= AV1 Main profile, the one hardware decoders
@@ -1223,12 +1344,28 @@ static int init_video(Pipe *p, AVFormatContext *ifmt, AVFormatContext *ofmt,
     if (!image && hdr) { /* tonemapped: the output really is bt709 now */
         p->enc->color_primaries = AVCOL_PRI_BT709;
         p->enc->color_trc       = AVCOL_TRC_BT709;
+    } else if (!image) {
+        const AVPixFmtDescriptor *d = av_pix_fmt_desc_get((AVPixelFormat)pix);
+
+        tag_colors(p->enc, p->dec, d && d->flags & (AV_PIX_FMT_FLAG_RGB |
+                                                    AV_PIX_FMT_FLAG_PAL));
     }
+    /* --max @F drops frames in push_frame, by the gap since the last one kept.
+     * A source at or under the cap keeps them all, however its timestamps
+     * jitter; over it, allow the gap the millisecond that matroska rounds to */
     if (!image && opt.max_fps > 0) {
-        p->min_gap = 1.0 / opt.max_fps; /* frames are dropped in decode_packet */
-        if (p->enc->framerate.num > 0 && av_q2d(p->enc->framerate) > opt.max_fps)
+        double fps = p->enc->framerate.num > 0 ? av_q2d(p->enc->framerate) : 0;
+
+        if (fps <= 0 || fps > opt.max_fps * 1.001) {
+            p->min_gap   = 1.0 / opt.max_fps - 0.001;
+            p->next_keep = -INFINITY;
+        }
+        if (p->min_gap > 0 && fps > 0)
             p->enc->framerate = av_d2q(opt.max_fps, 100000);
     }
+    /* each frame's own duration goes to the muxer: without it the last frame
+     * lasts 0 s, and the MP4 edit list then cuts it off */
+    p->enc->flags |= AV_CODEC_FLAG_FRAME_DURATION;
     if (ofmt->oformat->flags & AVFMT_GLOBALHEADER)
         p->enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
 
@@ -1413,7 +1550,21 @@ static int push_frame(AVFormatContext *ofmt, Pipe *p)
         av_frame_unref(f);
         return AVERROR(ERANGE);
     }
+    p->frames++;
     f->pts = f->best_effort_timestamp;
+    if (f->pts != AV_NOPTS_VALUE)
+        f->pts -= p->ts_off;
+    if (p->dec->codec_type == AVMEDIA_TYPE_VIDEO) {
+        /* what the container leaves out: FLV and AVI state no frame durations,
+         * and AVI has no time for the frames a B-frame decoder holds back */
+        if (f->duration <= 0 && p->dec->framerate.num > 0)
+            f->duration = av_rescale_q(1, av_inv_q(p->dec->framerate),
+                                       p->dec->pkt_timebase);
+        if (f->pts == AV_NOPTS_VALUE && p->frames > 1)
+            f->pts = p->next_pts;
+        if (f->pts != AV_NOPTS_VALUE)
+            p->next_pts = f->pts + f->duration;
+    }
     if ((p->prog || p->min_gap > 0) && f->pts != AV_NOPTS_VALUE) {
         double t = f->pts * av_q2d(p->dec->pkt_timebase);
 
@@ -1424,7 +1575,7 @@ static int push_frame(AVFormatContext *ofmt, Pipe *p)
                 av_frame_unref(f);
                 return 0;
             }
-            p->next_keep = t + p->min_gap * 0.999; /* float-safe spacing */
+            p->next_keep = t + p->min_gap;
         }
     }
     if (p->dec->codec_type == AVMEDIA_TYPE_VIDEO)
@@ -1441,10 +1592,12 @@ static int push_frame(AVFormatContext *ofmt, Pipe *p)
 static int decode_packet(AVFormatContext *ofmt, Pipe *p, AVPacket *pkt)
 {
     int ret = avcodec_send_packet(p->dec, pkt);
-    if (ret < 0 && ret != AVERROR_EOF)
+    if (ret == AVERROR(ENOMEM))
         return ret;
+    if (ret < 0 && ret != AVERROR_EOF)
+        p->bad++; /* a damaged packet: go on without it */
     for (;;) {
-        ret = avcodec_receive_frame(p->dec, p->dec_frame);
+        ret = next_frame(p->dec, p->dec_frame, &p->bad);
         if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
             return 0;
         if (ret < 0)
@@ -1469,6 +1622,25 @@ static int flush_pipe(AVFormatContext *ofmt, Pipe *p)
     return encode_write(ofmt, p, NULL);                 /* flush encoder  */
 }
 
+/* after the flush: did enough of the stream decode to call the result a copy of
+ * it? Damage here and there is only worth a warning, but not when most of the
+ * packets were lost, or when the output's main stream came out empty. */
+static int check_decoded(const Pipe *p, int main_stream)
+{
+    const char *what;
+
+    if (!p->dec || (!p->bad && (p->frames || !main_stream)))
+        return 0;
+    what = av_get_media_type_string(p->dec->codec_type);
+    if (!p->frames || p->bad > 2 * p->frames) {
+        av_log(NULL, AV_LOG_ERROR, "too little of the %s could be decoded "
+               "(%d frames, %d errors)\n", what, p->frames, p->bad);
+        return AVERROR_INVALIDDATA;
+    }
+    av_log(NULL, AV_LOG_WARNING, "skipped %d damaged %s packets\n", p->bad, what);
+    return 0;
+}
+
 static int input_can_rewind(const AVFormatContext *ifmt)
 {
     return ifmt->pb && (ifmt->pb->seekable & AVIO_SEEKABLE_NORMAL);
@@ -1489,9 +1661,9 @@ static int reopen_input(const char *in_path, AVFormatContext **ifmt,
     if (io->pb) {
         if ((pos = avio_seek(io->pb, 0, SEEK_SET)) < 0)
             return (int)pos;
-        ret = open_with_pb(ifmt, io->pb);
+        ret = open_with_pb(ifmt, io);
     } else {
-        ret = avformat_open_input(ifmt, in_path, NULL, NULL);
+        ret = open_input(ifmt, in_path, 0);
     }
     if (ret < 0)
         return ret;
@@ -1518,6 +1690,21 @@ static void output_type(int image, int audio_only, const char **mime, const char
     *ext  = image ? "avif" : audio_only ? "m4a" : "mp4";
 }
 
+/* do both paths name one file (a link counts)? Opening the output empties it,
+ * so the source would be gone before it was read */
+static int same_file(const char *in_path, const char *out_path)
+{
+    struct stat a, b;
+
+    return !is_pipe(in_path) && !is_pipe(out_path) &&
+           !stat(in_path, &a) && !stat(out_path, &b) &&
+           S_ISREG(a.st_mode) && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+/* the piped-output spool while it exists, else "" — global so that on_timeout
+ * can remove it */
+static char tmp_out[512];
+
 static int webify_run(const char *in_path, const char *out_path, int emit_json)
 {
     AVFormatContext *ifmt = NULL, *ofmt = NULL;
@@ -1525,7 +1712,6 @@ static int webify_run(const char *in_path, const char *out_path, int emit_json)
     StdinIO io = {};
     AVPacket *pkt = NULL;
     AVDictionary *muxopts = NULL;
-    char tmp_out[512] = "";
     const char *sink, *oname;
     enum InputKind kind;
     int ret, vidx, aidx, image = 0, audio_only = 0, mem_out = 0;
@@ -1533,10 +1719,16 @@ static int webify_run(const char *in_path, const char *out_path, int emit_json)
 
     av_log_set_level(AV_LOG_WARNING);
 
+    if (same_file(in_path, out_path)) {
+        av_log(NULL, AV_LOG_ERROR, "'%s' and '%s' are the same file: "
+               "write to another one\n", in_path, out_path);
+        return 1;
+    }
+
     if (is_pipe(in_path))
         ret = open_stdin_input(in_path, &ifmt, &io);
     else
-        ret = avformat_open_input(&ifmt, in_path, NULL, NULL);
+        ret = open_input(&ifmt, in_path, 0);
     if (ret < 0) {
         av_log(NULL, AV_LOG_ERROR, "cannot open '%s': %s\n", in_path, err2str(ret));
         goto end;
@@ -1552,7 +1744,7 @@ static int webify_run(const char *in_path, const char *out_path, int emit_json)
     }
     audio_only = kind == IN_AUDIO;
     image      = kind == IN_IMAGE;
-    if (!audio_only && (ret = check_canvas(ifmt->streams[vidx], in_path)) < 0)
+    if (!audio_only && (ret = check_picture(ifmt, vidx, in_path)) < 0)
         goto end;
 
     prog.tty      = isatty(STDERR_FILENO);
@@ -1613,6 +1805,16 @@ static int webify_run(const char *in_path, const char *out_path, int emit_json)
         goto end;
     if (aidx >= 0 && (ret = init_audio(&audio, ifmt, ofmt, aidx)) < 0)
         goto end;
+    /* the output starts at 0: a program or transport stream's clock starts
+     * anywhere, and the difference would be a blank lead-in */
+    if (!image && ifmt->start_time != AV_NOPTS_VALUE) {
+        if (video.dec)
+            video.ts_off = av_rescale_q(ifmt->start_time, AV_TIME_BASE_Q,
+                                        video.dec->pkt_timebase);
+        if (audio.dec)
+            audio.ts_off = av_rescale_q(ifmt->start_time, AV_TIME_BASE_Q,
+                                        audio.dec->pkt_timebase);
+    }
 
     if (!(pkt = av_packet_alloc())) {
         ret = AVERROR(ENOMEM);
@@ -1649,15 +1851,15 @@ static int webify_run(const char *in_path, const char *out_path, int emit_json)
     if (ret < 0)
         goto end;
 
-    /* the peek's still, pushed like any decoded frame; its input is already at
-     * EOF, so the read loop falls straight through to the flush */
+    /* the peek's still, pushed like any decoded frame, is the whole picture:
+     * nothing more is read */
     if (peeked.still) {
         av_frame_move_ref(video.dec_frame, peeked.still);
         if ((ret = push_frame(ofmt, &video)) < 0)
             goto end;
     }
 
-    while ((ret = av_read_frame(ifmt, pkt)) >= 0) {
+    while (!peeked.still && (ret = av_read_frame(ifmt, pkt)) >= 0) {
         if (video.dec && pkt->stream_index == video.in_index)
             ret = decode_packet(ofmt, &video, pkt);
         else if (audio.dec && pkt->stream_index == audio.in_index)
@@ -1666,12 +1868,16 @@ static int webify_run(const char *in_path, const char *out_path, int emit_json)
         if (ret < 0)
             goto end;
     }
-    if (ret != AVERROR_EOF)
+    /* a file cut short ends in "invalid data" rather than EOF: keep what came
+     * before it (check_decoded refuses the job if that is nothing) */
+    if (ret < 0 && ret != AVERROR_EOF && ret != AVERROR_INVALIDDATA)
         goto end;
 
-    if ((ret = flush_pipe(ofmt, &video)) < 0)
+    if ((ret = flush_pipe(ofmt, &video)) < 0 ||
+        (ret = flush_pipe(ofmt, &audio)) < 0)
         goto end;
-    if ((ret = flush_pipe(ofmt, &audio)) < 0)
+    if ((ret = check_decoded(&video, 1)) < 0 ||
+        (ret = check_decoded(&audio, audio_only)) < 0)
         goto end;
     ret = av_write_trailer(ofmt);
 
@@ -1703,9 +1909,11 @@ end:
             av_log(NULL, AV_LOG_ERROR, "cannot write output: %s\n",
                    err2str(ret));
         unlink(tmp_out);
+        tmp_out[0] = '\0';
     }
     if (ret < 0) {
-        av_log(NULL, AV_LOG_ERROR, "transcode failed: %s\n", err2str(ret));
+        av_log(NULL, AV_LOG_ERROR, "transcode failed: %s%s\n", err2str(ret),
+               ret == AVERROR(ENOMEM) ? " (WEBIFY_MEM_MB raises the limit)" : "");
         return 1;
     }
     /* --json: the bytes went to a file, so stdout is free for the result's type
@@ -1742,6 +1950,7 @@ static const char *mime_to_ext(const char *mime)
         { "audio/wav", "wav" },      { "audio/flac", "flac" },
         { "audio/ogg", "ogg" },      { "audio/aac", "aac" },
         { "audio/aiff", "aiff" },    { "audio/mp4", "m4a" },
+        { "image/avif", "avif" },    { "image/heic", "heic" },
     };
     for (size_t i = 0; i < FF_ARRAY_ELEMS(map); i++)
         if (!strcmp(mime, map[i].mime))
@@ -1808,15 +2017,16 @@ static void peek_identify(const char *path, char *mime, size_t mn,
 }
 
 /* the mimetype FFmpeg already knows for a container it opened but webify can't
- * transcode (audio-only, an undecodable video codec, or a canvas over
- * --max-pixels; `video` says a real video stream is present). Prefers the demuxer's
+ * transcode (an undecodable codec, a canvas over --max-pixels, a tiled HEIC;
+ * `kind` and `vidx` are pick_streams' verdict). Prefers the demuxer's
  * own mime_type (set for e.g. mp3 -> audio/mpeg); otherwise maps the stable
  * demuxer name, since most audio demuxers leave mime_type unset. Stays empty for
  * a demuxer that pins nothing useful (e.g. the generic image2 used for SVG) — the
  * caller then falls back to libmagic. */
-static void ffmpeg_mime(const AVFormatContext *ifmt, int video, char *mime,
-                        size_t mn)
+static void ffmpeg_mime(const AVFormatContext *ifmt, enum InputKind kind,
+                        int vidx, char *mime, size_t mn)
 {
+    int video = kind >= IN_IMAGE;
     const char *mt = ifmt->iformat->mime_type;
     if (mt && *mt) { /* a comma-joined list for some demuxers; take the first,
                       * or with a video stream the first video/ one (matroska's
@@ -1841,11 +2051,14 @@ static void ffmpeg_mime(const AVFormatContext *ifmt, int video, char *mime,
             av_strlcpy(mime, map[i].mime, mn);
             return;
         }
-    /* the mov/mp4/m4a family is one comma-joined demuxer name: an mp4 when it
-     * carries a video stream webify won't transcode (no decoder, or over
-     * --max-pixels), else audio (m4a) */
+    /* the mov/mp4/m4a family is one comma-joined demuxer name: a HEIC or AVIF
+     * image (told apart by the codec), an mp4 when it carries a video stream
+     * webify won't transcode (no decoder, or over --max-pixels), else audio (m4a) */
     if (av_match_name("mp4", n))
-        av_strlcpy(mime, video ? "video/mp4" : "audio/mp4", mn);
+        av_strlcpy(mime, kind == IN_IMAGE
+                             ? ifmt->streams[vidx]->codecpar->codec_id == AV_CODEC_ID_AV1
+                                   ? "image/avif" : "image/heic"
+                             : video ? "video/mp4" : "audio/mp4", mn);
 }
 
 /* --peek: identify the input and print {"mimetype","extension","supported",
@@ -1868,27 +2081,27 @@ static int webify_peek(const char *in_path)
                                      * expected supported:false path, not noise */
 
     int ret    = is_pipe(in_path) ? open_stdin_input(in_path, &ifmt, &io)
-                                  : avformat_open_input(&ifmt, in_path, NULL, NULL);
+                                  : open_input(&ifmt, in_path, 0);
     int opened = ret >= 0 && find_stream_info(ifmt) >= 0;
-    /* the same split and canvas gate webify_run applies, so a supported:true
+    /* the same split and picture gate webify_run applies, so a supported:true
      * never promises an output the transcode then rejects (an unsizable or
-     * over-large canvas reports the source's type instead) */
+     * over-large canvas, or a tiled image, reports the source's type instead) */
     enum InputKind kind = opened ? pick_streams(ifmt, &vidx, &aidx) : IN_NONE;
     int st = kind == IN_AUDIO ? aidx : vidx;
 
     /* a stream webify can actually decode (not just a demuxer match — e.g. SVG
      * is recognized but has no decoder): transcodes to avif/mp4/m4a */
     if (kind != IN_NONE && avcodec_find_decoder(ifmt->streams[st]->codecpar->codec_id) &&
-        (kind == IN_AUDIO || check_canvas(ifmt->streams[st], in_path) >= 0)) {
+        (kind == IN_AUDIO || check_picture(ifmt, vidx, in_path) >= 0)) {
         supported = 1;
         output_type(kind == IN_IMAGE, kind == IN_AUDIO, &mt, &ex);
         av_strlcpy(mime, mt, sizeof mime);
         av_strlcpy(ext, ex, sizeof ext);
     } else if (opened) {
         /* FFmpeg recognized the container but webify can't transcode it (an
-         * undecodable codec, an unsizable/over-large canvas): report the type
+         * undecodable codec, a picture check_picture refuses): report the type
          * FFmpeg already knows */
-        ffmpeg_mime(ifmt, kind >= IN_IMAGE, mime, sizeof mime);
+        ffmpeg_mime(ifmt, kind, vidx, mime, sizeof mime);
         if (*mime)
             av_strlcpy(ext, mime_to_ext(mime), sizeof ext);
     }
@@ -2121,13 +2334,27 @@ static void on_timeout(int)
     static const char msg[] = "webify: --timeout expired, killing transcode\n";
     ssize_t r = write(STDERR_FILENO, msg, sizeof(msg) - 1);
     (void)r;
+    if (tmp_out[0])
+        unlink(tmp_out);
     _exit(1);
 }
 
-static void sandbox_limits(void)
+/* the limits a run gets when nobody sets one. They are the last stop for a
+ * hostile file, not a target: a service should pass tighter ones that fit its
+ * box. Memory: enough for a 128 MP still (3-4 GB), the biggest thing
+ * --max-pixels lets in. Time: a film at veryslow on a small ARM box takes hours;
+ * --peek encodes nothing */
+#define DEFAULT_MEM_MB  4096
+#define DEFAULT_TIMEOUT (12 * 3600)
+#define PEEK_TIMEOUT    300
+
+static void sandbox_limits(int peek)
 {
     const char *mb = getenv("WEBIFY_MEM_MB");
+    long m = mb && *mb ? atol(mb) : DEFAULT_MEM_MB; /* 0 = no limit */
 
+    if (opt.timeout < 0)
+        opt.timeout = peek ? PEEK_TIMEOUT : DEFAULT_TIMEOUT;
     if (opt.timeout > 0) {
         struct sigaction sa = {};
         struct itimerval it = {};
@@ -2152,16 +2379,11 @@ static void sandbox_limits(void)
         cpu.rlim_max = cpu.rlim_cur;
         setrlimit(RLIMIT_CPU, &cpu);
     }
-    if (mb && *mb) { /* opt-in address-space cap (off by default: RLIMIT_AS
-                      * interacts badly with mmap allocators + thread stacks) */
-        long m = atol(mb);
+    if (m > 0) { /* address space: musl's allocator maps little it doesn't use */
+        struct rlimit as;
 
-        if (m > 0) {
-            struct rlimit as;
-
-            as.rlim_cur = as.rlim_max = (rlim_t)m * 1024 * 1024;
-            setrlimit(RLIMIT_AS, &as);
-        }
+        as.rlim_cur = as.rlim_max = (rlim_t)m * 1024 * 1024;
+        setrlimit(RLIMIT_AS, &as);
     }
 }
 
@@ -2173,7 +2395,7 @@ static void sandbox_apply(const char *in_path, const char *out_path)
 {
     if (getenv("WEBIFY_NO_SANDBOX"))
         return;
-    sandbox_limits();
+    sandbox_limits(!out_path);
     sandbox_fs(in_path, out_path);
     if (!getenv("WEBIFY_NO_SECCOMP"))
         sandbox_seccomp();
@@ -2228,7 +2450,8 @@ static int usage(FILE *f, int status)
             "                         pixels (w*h); a decompression-bomb guard\n"
             "                         (default 134217728 = 128 MP; 0 = off)\n"
             "      --timeout <S>      kill the transcode after S wall-clock\n"
-            "                         seconds (default 0 = unlimited)\n"
+            "                         seconds (default 43200 = 12 h, --peek 300;\n"
+            "                         0 = unlimited)\n"
             "      --json             after writing to a file <output>, print the\n"
             "                         result's {mimetype,extension} JSON to stdout\n"
             "      --peek <input>     identify <input> and print a {mimetype,\n"
@@ -2334,7 +2557,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     /* open_with_pb frees ifmt itself on failure */
     if (alloc_stdin_pb(&io, mem_read, mem_seek) >= 0 &&
-        open_with_pb(&ifmt, io.pb) >= 0) {
+        open_with_pb(&ifmt, &io) >= 0) {
         ifmt->probesize            = 1 << 20;
         ifmt->max_analyze_duration = AV_TIME_BASE;
         /* any video stream, cover art included: more decoders under the fuzzer */

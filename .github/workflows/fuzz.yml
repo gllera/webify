@@ -74,7 +74,7 @@ jobs:
           SECONDS_BUDGET='${{ github.event.inputs.seconds || 600 }}'
           docker run --rm \
             -v "$PWD/fuzzbin:/b:ro" -v "$PWD/corpus:/corpus" -v "$PWD:/out" \
-            -w /out alpine:3.24 sh -c "
+            -w /out alpine:3.25 sh -c "
               apk add -q libstdc++ &&
               /b/webify_fuzz -artifact_prefix=/out/crash- \
                 -max_total_time=$SECONDS_BUDGET -rss_limit_mb=2048 -timeout=25 \

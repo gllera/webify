@@ -42,7 +42,8 @@ file arguments):
   upscales. With no box at all, images keep their resolution and video fits
   within a height of 480; giving a box replaces that default entirely. The
   `@F` part is video only and off by default: drop frames to cap the frame
-  rate (e.g. `--max @30` halves the frame budget of a 60 fps screencast).
+  rate (e.g. `--max @30` halves the frame budget of a 60 fps screencast; a
+  source at or under the cap keeps every frame).
   Each part is optional: `720`, `480x854`, `720x`, `@30`, and `480x@30`
   are all valid.
 - `--max-pixels <N>` — reject any decoded frame larger than `N` pixels
@@ -50,9 +51,15 @@ file arguments):
   over-large frame is refused before it is allocated (`--peek` reports such an
   input as `supported:false`). Default `134217728` (128 MP — well above 8K or
   a 108 MP phone photo); `0` disables. Also `WEBIFY_MAX_PIXELS`.
-- `--timeout <S>` — kill the transcode after `S` wall-clock seconds. Default `0`
-  (unlimited); a batch caller feeding untrusted input should set it. Also
+- `--timeout <S>` — kill the transcode after `S` wall-clock seconds; `0` =
+  unlimited. Default 12 hours (5 minutes for `--peek`), which only stops a
+  runaway: a batch caller feeding untrusted input should set its own. Also
   `WEBIFY_TIMEOUT`.
+- `WEBIFY_MEM_MB` (environment only) — the memory limit, in MB of address space;
+  `0` = unlimited. Default `4096`, enough for a 128 MP still. Reading a file's
+  index is always held to 512 MB of it, because a 1 KB MP4 can declare one that
+  takes gigabytes. A service should set less: 2048 is enough for a 48 MP photo or
+  an 8K video scaled down.
 - `--json` — after writing to a **file** `<output>`, print the result's
   `{"mimetype","extension"}` as JSON to stdout (e.g.
   `{"mimetype":"image/avif","extension":"avif"}`). The media bytes are
@@ -62,10 +69,10 @@ file arguments):
 - `--peek <input>` — identify `<input>` and print
   `{"mimetype","extension","supported","encoding"}` **without** encoding (just
   open + probe). If webify can transcode it, it predicts the output type
-  (`image/avif` / `video/mp4`, `supported:true`). Otherwise `supported:false` and
-  the browser-compatible source type, so a caller hosts the original unchanged:
-  audio-only and other media FFmpeg recognizes are typed by **FFmpeg** itself
-  (e.g. `audio/mpeg`, `audio/wav`); non-media (PDF, SVG, fonts, …) is sniffed by
+  (`image/avif` / `video/mp4` / `audio/mp4`, `supported:true`). Otherwise
+  `supported:false` and the source's own type, so a caller hosts the original
+  unchanged: media FFmpeg recognizes but webify can't convert is typed by
+  **FFmpeg** itself (e.g. `image/heic`); non-media (PDF, SVG, fonts, …) is sniffed by
   a statically-linked, **embedded** **libmagic** — looking *inside* a gzip
   wrapper and reporting the inner type with `encoding:"gzip"` (an HTTP
   `Content-Encoding`). Everything is in the binary, so there is no runtime
@@ -75,6 +82,10 @@ file arguments):
   vendored FFmpeg version baked into the binary.
 
 Exit status: 0 on success, 1 when a conversion fails, 2 for usage errors.
+Some inputs are refused (status 1) rather than converted badly: an output that is
+the same file as the input, a tiled HEIC/AVIF (how phones store photos) and an
+AVIF with transparency, which webify can't read whole yet. A damaged or
+cut-short file converts with a warning, as long as most of it decodes.
 When stderr is a terminal and the input declares a duration, video
 conversions print percentage progress.
 
@@ -86,7 +97,8 @@ the filesystem to the input file, the output's directory and `$TMPDIR`; a
 **seccomp-bpf allowlist** kills (`SIGSYS`) any syscall a transcode doesn't
 make — including `execve`, `socket`, `connect`, `ptrace` and `mount` — so a
 decoder exploit can neither run a program nor open a network connection; and
-`--max-pixels` / `--timeout` cap a decompression bomb or a runaway loop. The
+`--max-pixels`, `--timeout` and `WEBIFY_MEM_MB` cap a decompression bomb or a
+runaway loop, with defaults in force when none is given. The
 guards are best-effort (an old kernel simply gets fewer) and never change the
 output bytes. Set `WEBIFY_NO_SANDBOX=1` to disable them for debugging (or
 `WEBIFY_NO_SECCOMP=1` for just the syscall filter).

@@ -11,7 +11,7 @@
 # pinned minor so the toolchain doesn't drift between builds
 # (cmake + yasm are for libaom: its cmake nasm probe rejects nasm 3.x;
 # linux-headers for zimg's arm64 cpu detection: asm/hwcap.h)
-FROM alpine:3.24 AS base
+FROM alpine:3.25 AS base
 
 RUN apk add --no-cache \
     autoconf automake libtool \
@@ -108,9 +108,9 @@ COPY --from=fuzz /webify_fuzz /webify_fuzz
 # the golden hashes — are byte-stable and independent of the host toolchain.
 # `docker run` it to gate a build (WEBIFY_GOLDEN=1 enforces the hashes); run with
 # `-e REBASELINE=1 -v "$PWD/goldens:/src/goldens"` to refresh them on the host.
-FROM alpine:3.24 AS test
+FROM alpine:3.25 AS test
 RUN apk add --no-cache bash coreutils findutils grep gawk sed python3
-COPY --from=mwader/static-ffmpeg:9.0.2@sha256:7d9bdaaf887f7e6ce6151f67325c344074b5ff1fb75316011c3376503e449a7b \
+COPY --from=mwader/static-ffmpeg:9.1-1@sha256:52d9dd0ea1d6521e6205634f27bb187860b1c5a4bb8f7f1279aded27184ae138 \
      /ffmpeg /ffprobe /usr/local/bin/
 COPY --from=build /webify /usr/local/bin/webify
 WORKDIR /src

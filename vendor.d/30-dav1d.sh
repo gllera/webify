@@ -3,9 +3,9 @@
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
-DAV1D_VERSION=1.5.4
+DAV1D_VERSION=1.5.5
 # sha256 matches the publisher's checksum file
-DAV1D_SHA256=686616b7c69eb88d44459391ab25cac13b6647a3b288835c5784e71c1514a5c5
+DAV1D_SHA256=ca96b1d0ba3f01f55de7231d775892b64994ba061aaeeaaa4f662a390b3abf9e
 # tarball URL, @V@ = DAV1D_VERSION (update-vendor.sh probes with it too)
 DAV1D_URL=https://downloads.videolan.org/pub/videolan/dav1d/@V@/dav1d-@V@.tar.xz
 

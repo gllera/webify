@@ -5,6 +5,9 @@
 # Only what `webify` needs is compiled in:
 #   - demuxers/decoders to READ popular video files (mp4/mkv/webm/avi/flv/ts/wmv/ogg...)
 #     and image files (jpeg/png/webp/gif/bmp/tiff/heic/avif)
+#   - raw-stream demuxers (mpegvideo...loas): how the mpegps/mpegts demuxers
+#     recognize a stream the container doesn't name; without them a .vob or .mpg
+#     loses its video
 #   - encoders libx264 + native aac (mp4 muxer) and libaom-av1 (avif muxer)
 #   - the filters used by the fixed pipeline (scale, format, aformat, aresample,
 #     transpose/hflip/vflip for phone-rotation metadata, zscale/tonemap for
@@ -12,9 +15,9 @@
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
-FFMPEG_VERSION=9.0.2
+FFMPEG_VERSION=9.1
 # pinned from a verified-good download
-FFMPEG_SHA256=8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
+FFMPEG_SHA256=1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
 # tarball URL, @V@ = FFMPEG_VERSION (update-vendor.sh probes with it too)
 FFMPEG_URL=https://ffmpeg.org/releases/ffmpeg-@V@.tar.xz
 
@@ -36,6 +39,7 @@ echo "==> building ffmpeg"
         --enable-libdav1d --enable-libzimg --enable-libaom --enable-libx264 \
         --enable-protocol=file,pipe \
         --enable-demuxer=mov,matroska,avi,flv,mpegts,mpegps,asf,ogg,wav,mp3,aac,flac \
+        --enable-demuxer=mpegvideo,h264,hevc,m4v,ac3,eac3,dts,truehd,loas \
         --enable-demuxer=image2,gif,image_bmp_pipe,image_jpeg_pipe,image_png_pipe,image_tiff_pipe,image_webp_pipe \
         --enable-decoder=h264,hevc,vp8,vp9,libdav1d,mpeg1video,mpeg2video,mpeg4,msmpeg4v1,msmpeg4v2,msmpeg4v3,wmv1,wmv2,wmv3,vc1,h263,flv,vp6,vp6f,theora,mjpeg \
         --enable-decoder=aac,aac_latm,ac3,eac3,mp2,mp3,opus,vorbis,flac,alac,wmav1,wmav2,wmapro,dca,truehd,adpcm_ms,adpcm_ima_wav \
